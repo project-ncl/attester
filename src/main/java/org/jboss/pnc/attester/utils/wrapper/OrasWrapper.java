@@ -35,25 +35,36 @@ public class OrasWrapper {
     DigestGenerator digestGenerator;
 
     /**
-     * Publishes the complete provenance statement together with its Sigstore bundle.
-     * The bundle itself also embeds the signed statement in its DSSE payload, while
-     * the separate statement layer makes direct inspection and comparison simpler.
+     * Publishes the provenance statements together with their Sigstore bundles as a
+     * single OCI artifact. A bundle itself also embeds the signed statement in its DSSE
+     * payload, while the separate statement layers make direct inspection and comparison
+     * simpler.
      *
+     * <p>
+     * A statement whose subject list exceeds the Cosign verification limit is signed as
+     * several chunks, so this accepts one layer pair per chunk. All chunks of a build
+     * variant are published under one tag, which keeps a single manifest digest to record
+     * downstream.
+     *
+     * @param statements the chunk statements, in chunk order; must be non-empty
+     * @param bundles the Sigstore bundle for each statement, in the same order
      * @return the OCI manifest SHA-256 without the {@code sha256:} prefix
      */
     public String pushBuildAttestation(
             String imageNameTag,
-            Path statement,
-            Path bundle) throws IOException, InterruptedException {
+            List<Path> statements,
+            List<Path> bundles) throws IOException, InterruptedException {
 
-        Path parent = requireSameParent(statement, bundle);
+        if (statements.isEmpty()) {
+            throw new IllegalArgumentException("At least one provenance statement is required");
+        }
+        if (statements.size() != bundles.size()) {
+            throw new IllegalArgumentException(
+                    "Each statement needs exactly one bundle, got " + statements.size() + " statements and "
+                            + bundles.size() + " bundles");
+        }
 
-        // NCL-9852: generate shas for the statement and bundle
-        List<Path> hashPaths = digestGenerator.generateDigests(statement);
-        List<Path> hashBundlePaths = digestGenerator.generateDigests(bundle);
-
-        String statementLayer = statement.getFileName() + ":" + IN_TOTO_STATEMENT_MEDIA_TYPE;
-        String bundleLayer = bundle.getFileName() + ":" + SIGSTORE_BUNDLE_MEDIA_TYPE;
+        Path parent = requireSameParent(Stream.concat(statements.stream(), bundles.stream()).toList());
 
         List<String> commands = new ArrayList<>(
                 List.of(
@@ -64,13 +75,20 @@ public class OrasWrapper {
                         "--password-stdin",
                         "--artifact-type",
                         SIGSTORE_BUNDLE_MEDIA_TYPE,
-                        imageNameTag,
-                        statementLayer,
-                        bundleLayer));
+                        imageNameTag));
 
-        List<Path> combinedHashs = Stream.concat(hashPaths.stream(), hashBundlePaths.stream()).toList();
-        for (Path path : combinedHashs) {
-            commands.add(path.getFileName().toString() + ":" + HASH_MEDIA_TYPE);
+        for (Path statement : statements) {
+            commands.add(statement.getFileName() + ":" + IN_TOTO_STATEMENT_MEDIA_TYPE);
+        }
+        for (Path bundle : bundles) {
+            commands.add(bundle.getFileName() + ":" + SIGSTORE_BUNDLE_MEDIA_TYPE);
+        }
+
+        // NCL-9852: generate shas for every statement and bundle
+        for (Path path : Stream.concat(statements.stream(), bundles.stream()).toList()) {
+            for (Path hashPath : digestGenerator.generateDigests(path)) {
+                commands.add(hashPath.getFileName().toString() + ":" + HASH_MEDIA_TYPE);
+            }
         }
 
         log.info("Running oras command: {} for image tag: {}", commands, imageNameTag);
@@ -105,19 +123,26 @@ public class OrasWrapper {
         return matcher.group(1).toLowerCase();
     }
 
-    private static Path requireSameParent(Path first, Path second) {
-        if (!Files.isRegularFile(first)) {
-            throw new IllegalStateException("Provenance statement does not exist: " + first);
+    /**
+     * Checks that every layer file exists and shares one directory, which oras requires
+     * because layers are passed as file names relative to the process working directory.
+     *
+     * @return the common parent directory
+     */
+    private static Path requireSameParent(List<Path> paths) {
+        Path commonParent = null;
+        for (Path path : paths) {
+            if (!Files.isRegularFile(path)) {
+                throw new IllegalStateException("Attestation layer does not exist: " + path);
+            }
+            Path parent = path.toAbsolutePath().getParent();
+            if (commonParent == null) {
+                commonParent = parent;
+            } else if (!commonParent.equals(parent)) {
+                throw new IllegalArgumentException(
+                        "Provenance statements and bundles must be in the same directory");
+            }
         }
-        if (!Files.isRegularFile(second)) {
-            throw new IllegalStateException("Sigstore bundle does not exist: " + second);
-        }
-
-        Path firstParent = first.toAbsolutePath().getParent();
-        Path secondParent = second.toAbsolutePath().getParent();
-        if (!firstParent.equals(secondParent)) {
-            throw new IllegalArgumentException("Provenance statement and bundle must be in the same directory");
-        }
-        return firstParent;
+        return commonParent;
     }
 }
