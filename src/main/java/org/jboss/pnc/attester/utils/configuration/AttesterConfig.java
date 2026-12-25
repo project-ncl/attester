@@ -40,6 +40,16 @@ public class AttesterConfig {
     @ConfigProperty(name = "attester.addBuildAttribute", defaultValue = "true")
     boolean addBuildAttribute;
 
+    /**
+     * Maximum number of in-toto subjects per signed statement. Statements with more
+     * subjects are split into several signed bundles, because Cosign rejects a statement
+     * with more than 1024 subjects on any claims-checking verification path. Raising this
+     * above 1024 makes the published provenance unverifiable; see
+     * {@link org.jboss.pnc.attester.utils.statement.ProvenanceChunker}.
+     */
+    @ConfigProperty(name = "attester.maxSubjectsPerStatement", defaultValue = "1024")
+    int maxSubjectsPerStatement;
+
     @ConfigProperty(name = "attester.kafkaListenerAttest", defaultValue = "false")
     boolean kafkaListenerAttest;
 

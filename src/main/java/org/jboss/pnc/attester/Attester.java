@@ -2,7 +2,9 @@ package org.jboss.pnc.attester;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -10,6 +12,7 @@ import jakarta.inject.Inject;
 import org.jboss.pnc.api.slsa.dto.provenance.v1.Provenance;
 import org.jboss.pnc.attester.utils.client.OrchClient;
 import org.jboss.pnc.attester.utils.configuration.AttesterConfig;
+import org.jboss.pnc.attester.utils.statement.ProvenanceChunker;
 import org.jboss.pnc.attester.utils.wrapper.CosignWrapper;
 import org.jboss.pnc.attester.utils.wrapper.OrasWrapper;
 import org.jboss.pnc.common.log.LogSanitizer;
@@ -22,10 +25,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class Attester {
 
-    private static final String FULL_STATEMENT_FILENAME = "full-provenance.json";
-    private static final String REDACTED_STATEMENT_FILENAME = "provenance.json";
-    private static final String FULL_BUNDLE_FILENAME = "full-provenance.sigstore.json";
-    private static final String REDACTED_BUNDLE_FILENAME = "provenance.sigstore.json";
+    private static final String FULL_BASE_NAME = "full-provenance";
+    private static final String REDACTED_BASE_NAME = "provenance";
 
     @Inject
     OrchClient orchClient;
@@ -75,35 +76,23 @@ public class Attester {
 
         java.nio.file.Path workDirectory = Files.createTempDirectory("pnc-attester-" + tagSafeBuildId + "-");
         try {
-            java.nio.file.Path fullStatement = workDirectory.resolve(FULL_STATEMENT_FILENAME);
-            java.nio.file.Path fullBundle = workDirectory.resolve(FULL_BUNDLE_FILENAME);
-            java.nio.file.Path redactedStatement = workDirectory.resolve(REDACTED_STATEMENT_FILENAME);
-            java.nio.file.Path redactedBundle = workDirectory.resolve(REDACTED_BUNDLE_FILENAME);
+            log.info("Signing full provenance statement for build: {}", sanitizedBuildId);
+            SignedStatements full = writeAndSign(fullProvenance, workDirectory, FULL_BASE_NAME);
 
-            // Write the complete in-toto statements returned by PNC. Do not extract
-            // provenance.getPredicate(): cosign --statement must receive the full
-            // statement, including _type, subject, predicateType, and predicate.
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(fullStatement.toFile(), fullProvenance);
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(redactedStatement.toFile(), redactedProvenance);
-
-            log.info("Signing complete full provenance statement for build: {}", sanitizedBuildId);
-            cosignWrapper.attestStatement(fullStatement, fullBundle);
-
-            log.info("Signing complete redacted provenance statement for build: {}", sanitizedBuildId);
-            cosignWrapper.attestStatement(redactedStatement, redactedBundle);
+            log.info("Signing redacted provenance statement for build: {}", sanitizedBuildId);
+            SignedStatements redacted = writeAndSign(redactedProvenance, workDirectory, REDACTED_BASE_NAME);
 
             String image = config.getContainerImage();
             String fullTag = image + ":build-" + tagSafeBuildId + "-full-provenance";
             String redactedTag = image + ":build-" + tagSafeBuildId + "-provenance";
 
-            log.info("Publishing full provenance statement and signed bundle to {}", fullTag);
-            String fullManifestSha256 = orasWrapper.pushBuildAttestation(fullTag, fullStatement, fullBundle);
+            log.info("Publishing full provenance statements and signed bundles to {}", fullTag);
+            String fullManifestSha256 = orasWrapper
+                    .pushBuildAttestation(fullTag, full.statements(), full.bundles());
 
-            log.info("Publishing redacted provenance statement and signed bundle to {}", redactedTag);
-            String redactedManifestSha256 = orasWrapper.pushBuildAttestation(
-                    redactedTag,
-                    redactedStatement,
-                    redactedBundle);
+            log.info("Publishing redacted provenance statements and signed bundles to {}", redactedTag);
+            String redactedManifestSha256 = orasWrapper
+                    .pushBuildAttestation(redactedTag, redacted.statements(), redacted.bundles());
 
             String fullReference = image + "@sha256:" + fullManifestSha256;
             String redactedReference = image + "@sha256:" + redactedManifestSha256;
@@ -126,7 +115,11 @@ public class Attester {
                         redactedReference);
             }
 
-            log.info("Created two signed full-statement provenance bundles for build: {}", sanitizedBuildId);
+            log.info(
+                    "Created {} signed full and {} signed redacted provenance bundles for build: {}",
+                    full.bundles().size(),
+                    redacted.bundles().size(),
+                    sanitizedBuildId);
 
             // Preserve the useful endpoint response by returning the complete,
             // non-redacted provenance statement.
@@ -137,6 +130,55 @@ public class Attester {
         } finally {
             deleteRecursively(workDirectory);
         }
+    }
+
+    /**
+     * Writes a provenance statement and signs it, splitting it first when it carries more
+     * subjects than a single statement may hold. Each chunk becomes its own statement file
+     * and its own Sigstore bundle.
+     *
+     * <p>
+     * A statement that fits keeps the historical {@code <baseName>.json} and
+     * {@code <baseName>.sigstore.json} names; a split one uses {@code <baseName>-<i>.json}
+     * and {@code <baseName>-<i>.sigstore.json}, so existing consumers of unsplit builds see
+     * no change.
+     */
+    private SignedStatements writeAndSign(
+            Provenance provenance,
+            java.nio.file.Path workDirectory,
+            String baseName) throws Exception {
+
+        List<Provenance> chunks = ProvenanceChunker.chunk(provenance, config.getMaxSubjectsPerStatement());
+        if (chunks.size() > 1) {
+            log.info(
+                    "Statement {} has {} subjects, splitting into {} chunks of at most {} subjects",
+                    baseName,
+                    provenance.getSubject().size(),
+                    chunks.size(),
+                    config.getMaxSubjectsPerStatement());
+        }
+
+        List<java.nio.file.Path> statements = new ArrayList<>();
+        List<java.nio.file.Path> bundles = new ArrayList<>();
+        for (int i = 0; i < chunks.size(); i++) {
+            String name = chunks.size() == 1 ? baseName : baseName + "-" + i;
+            java.nio.file.Path statement = workDirectory.resolve(name + ".json");
+            java.nio.file.Path bundle = workDirectory.resolve(name + ".sigstore.json");
+
+            // Write the complete in-toto statement. Do not extract getPredicate():
+            // cosign --statement must receive the full statement, including _type,
+            // subject, predicateType, and predicate.
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(statement.toFile(), chunks.get(i));
+            cosignWrapper.attestStatement(statement, bundle);
+
+            statements.add(statement);
+            bundles.add(bundle);
+        }
+        return new SignedStatements(List.copyOf(statements), List.copyOf(bundles));
+    }
+
+    /** The statement files of one provenance variant and the bundle signing each. */
+    private record SignedStatements(List<java.nio.file.Path> statements, List<java.nio.file.Path> bundles) {
     }
 
     private static String toTagPart(String value) {
